@@ -38,11 +38,15 @@ fn run() -> Result<(), String> {
 }
 
 fn export_layout(socket_path: &Path) -> Result<herdr_balance_panes::LayoutExport, String> {
-    let request = layout_export_request(
-        "balance:export",
-        env_tab_id().as_deref(),
-        env_pane_id().as_deref(),
-    );
+    // layout.export rejects requests that set both tab_id and pane_id.
+    // Prefer the tab from plugin context; fall back to pane, then active tab.
+    let tab_id = env_tab_id();
+    let pane_id = if tab_id.is_none() {
+        env_pane_id()
+    } else {
+        None
+    };
+    let request = layout_export_request("balance:export", tab_id.as_deref(), pane_id.as_deref());
     let response = request_json(socket_path, &request)?;
     parse_layout_export(&response)
 }
