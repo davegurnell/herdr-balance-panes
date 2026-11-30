@@ -110,7 +110,7 @@ grep -Fq '"method":"layout.export"' "$log" || {
   exit 1
 }
 
-# root should rebalance to 1/3; nested second child to 0.5
+# A | (B / C): two columns, so root rebalances to 0.5; nested rows to 0.5
 python3 - "$log" <<'PY'
 import json
 import sys
@@ -122,7 +122,7 @@ ratio_reqs = [req for req in requests if req["method"] == "layout.set_split_rati
 assert len(ratio_reqs) == 2, ratio_reqs
 root = next(req for req in ratio_reqs if req["params"]["path"] == [])
 nested = next(req for req in ratio_reqs if req["params"]["path"] == [True])
-assert abs(root["params"]["ratio"] - (1 / 3)) < 1e-5, root
+assert abs(root["params"]["ratio"] - 0.5) < 1e-5, root
 assert abs(nested["params"]["ratio"] - 0.5) < 1e-5, nested
 assert root["params"]["tab_id"] == "w1:t1"
 print("ok - herdr-balance-panes")

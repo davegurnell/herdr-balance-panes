@@ -9,10 +9,31 @@ pub const RATIO_EPSILON: f32 = 1e-4;
 pub const MIN_RATIO: f32 = 0.1;
 pub const MAX_RATIO: f32 = 0.9;
 
+/// The axis a split divides along. `Horizontal` places its children side by
+/// side (columns); `Vertical` stacks them (rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+impl Axis {
+    fn from_direction(direction: Option<&str>) -> Option<Self> {
+        match direction? {
+            "right" | "left" => Some(Self::Horizontal),
+            "down" | "up" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayoutNode {
     Pane,
     Split {
+        /// `None` when Herdr reports a direction we do not recognise; such a
+        /// split falls back to weighting by total leaf count.
+        axis: Option<Axis>,
         ratio: f32,
         first: Box<LayoutNode>,
         second: Box<LayoutNode>,
@@ -61,6 +82,7 @@ struct LayoutJson {
 enum LayoutNodeJson {
     Pane {},
     Split {
+        direction: Option<String>,
         ratio: f32,
         first: Box<LayoutNodeJson>,
         second: Box<LayoutNodeJson>,
@@ -72,10 +94,12 @@ impl From<LayoutNodeJson> for LayoutNode {
         match value {
             LayoutNodeJson::Pane {} => Self::Pane,
             LayoutNodeJson::Split {
+                direction,
                 ratio,
                 first,
                 second,
             } => Self::Split {
+                axis: Axis::from_direction(direction.as_deref()),
                 ratio,
                 first: Box::new((*first).into()),
                 second: Box::new((*second).into()),
@@ -125,6 +149,27 @@ pub fn count_leaves(node: &LayoutNode) -> usize {
     }
 }
 
+/// How many panes `node` lays out along `axis`.
+///
+/// A split along the same axis puts its children end to end, so their
+/// weights add. A perpendicular split stacks them across the axis, so it only
+/// needs as much room as its heavier child. Without this, a column of three
+/// rows inside a row of columns would claim three columns' worth of width.
+pub fn axis_weight(node: &LayoutNode, axis: Axis) -> usize {
+    match node {
+        LayoutNode::Pane => 1,
+        LayoutNode::Split {
+            axis: Some(split_axis),
+            first,
+            second,
+            ..
+        } if *split_axis != axis => axis_weight(first, axis).max(axis_weight(second, axis)),
+        LayoutNode::Split { first, second, .. } => {
+            axis_weight(first, axis) + axis_weight(second, axis)
+        }
+    }
+}
+
 pub fn clamp_ratio(ratio: f32) -> f32 {
     if !ratio.is_finite() {
         return 0.5;
@@ -135,7 +180,8 @@ pub fn clamp_ratio(ratio: f32) -> f32 {
 /// Compute split-ratio updates that evenly size panes by leaf weight.
 ///
 /// Same idea as tmux `select-layout -E`: preserve topology, set each split's
-/// first-child ratio to `first_leaves / total_leaves`.
+/// first-child ratio to `first_weight / total_weight`, where a child's weight
+/// is the number of panes it lays out along that split's axis.
 pub fn balanced_updates(root: &LayoutNode) -> Vec<SplitUpdate> {
     let mut updates = Vec::new();
     collect_balanced_updates(root, &mut Vec::new(), &mut updates);
@@ -150,14 +196,19 @@ fn collect_balanced_updates(
     match node {
         LayoutNode::Pane => {}
         LayoutNode::Split {
+            axis,
             ratio,
             first,
             second,
         } => {
-            let first_leaves = count_leaves(first).max(1);
-            let second_leaves = count_leaves(second).max(1);
-            let total = first_leaves + second_leaves;
-            let desired = clamp_ratio(first_leaves as f32 / total as f32);
+            let weight = |child: &LayoutNode| match axis {
+                Some(axis) => axis_weight(child, *axis),
+                None => count_leaves(child),
+            };
+            let first_weight = weight(first).max(1);
+            let second_weight = weight(second).max(1);
+            let total = first_weight + second_weight;
+            let desired = clamp_ratio(first_weight as f32 / total as f32);
             if (desired - ratio).abs() > RATIO_EPSILON {
                 updates.push(SplitUpdate {
                     path: path.clone(),
@@ -266,6 +317,25 @@ mod tests {
 
     fn split(ratio: f32, first: LayoutNode, second: LayoutNode) -> LayoutNode {
         LayoutNode::Split {
+            axis: None,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn cols(ratio: f32, first: LayoutNode, second: LayoutNode) -> LayoutNode {
+        LayoutNode::Split {
+            axis: Some(Axis::Horizontal),
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn rows(ratio: f32, first: LayoutNode, second: LayoutNode) -> LayoutNode {
+        LayoutNode::Split {
+            axis: Some(Axis::Vertical),
             ratio,
             first: Box::new(first),
             second: Box::new(second),
@@ -299,6 +369,51 @@ mod tests {
         assert!((updates[0].ratio - (1.0 / 3.0)).abs() < 1e-5);
         assert_eq!(updates[1].path, vec![true]);
         assert!((updates[1].ratio - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn column_of_rows_counts_as_one_column() {
+        // A | (B / C / D) | E → three equal columns, the middle one split
+        // into three equal rows.
+        let middle = rows(0.5, pane(), rows(0.5, pane(), pane()));
+        let root = cols(0.5, pane(), cols(0.5, middle, pane()));
+        let updates = balanced_updates(&root);
+        let ratio_at = |path: Vec<bool>| {
+            updates
+                .iter()
+                .find(|update| update.path == path)
+                .map(|update| update.ratio)
+        };
+        assert!((ratio_at(vec![]).unwrap() - (1.0 / 3.0)).abs() < 1e-5);
+        assert_eq!(ratio_at(vec![true]), None, "inner column split stays 0.5");
+        assert!((ratio_at(vec![true, false]).unwrap() - (1.0 / 3.0)).abs() < 1e-5);
+        assert_eq!(ratio_at(vec![true, false, true]), None);
+    }
+
+    #[test]
+    fn perpendicular_split_takes_heavier_child() {
+        // (A | B) / (C | D | E): the rows split 1:1, not 2:3.
+        let top = cols(0.5, pane(), pane());
+        let bottom = cols(1.0 / 3.0, pane(), cols(0.5, pane(), pane()));
+        let root = rows(0.3, top, bottom);
+        let updates = balanced_updates(&root);
+        assert_eq!(updates[0].path, Vec::<bool>::new());
+        assert!((updates[0].ratio - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_split_direction_into_axis() {
+        let json = r#"{"id":"t1","result":{"type":"layout_export","layout":{"tab_id":"w1:t1",
+          "root":{"type":"split","direction":"down","ratio":0.5,
+            "first":{"type":"pane"},"second":{"type":"pane"}}}}}"#;
+        let export = parse_layout_export(json).unwrap();
+        assert!(matches!(
+            export.root,
+            LayoutNode::Split {
+                axis: Some(Axis::Vertical),
+                ..
+            }
+        ));
     }
 
     #[test]
